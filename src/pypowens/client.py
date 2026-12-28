@@ -22,6 +22,7 @@ from .exceptions import (
     PowensAuthError,
     PowensConfigError,
     PowensError,
+    PowensPaginationError,
     PowensRateLimitError,
 )
 from .models import (
@@ -87,7 +88,18 @@ def _resolve_host(domain: str) -> str:
     # Drop a trailing /2.0 if the caller included it.
     if host.endswith(API_PATH):
         host = host[: -len(API_PATH)]
+    # The permanent token goes with every request: clear text only to this machine.
+    parts = urlsplit(host)
+    if parts.scheme != "https" and parts.hostname not in ("127.0.0.1", "localhost", "::1"):
+        raise PowensConfigError(f"Powens must be reached over https, not {host!r}.")
     return host
+
+
+def _listed(endpoint: str, items: Any) -> list[dict[str, Any]]:
+    """``items`` if it is a list of objects; anything else is not an empty listing."""
+    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+        raise PowensPaginationError(f"{endpoint}: the response does not hold its list")
+    return items
 
 
 class PowensClient:
@@ -174,7 +186,8 @@ class PowensClient:
             # An absolute href may only point inside this API: the bearer token is
             # attached to every request, so following a ``_links.next`` towards any
             # other host would exfiltrate the permanent token.
-            if urlsplit(endpoint_or_href).netloc != urlsplit(self._host).netloc:
+            target, host = urlsplit(endpoint_or_href), urlsplit(self._host)
+            if (target.scheme, target.netloc) != (host.scheme, host.netloc):
                 raise PowensError(
                     f"Refusing to follow a link outside the API host: {endpoint_or_href!r}"
                     f" (expected host {self._host!r})."
@@ -310,6 +323,51 @@ class PowensClient:
             request_id=request_id,
         )
 
+    async def _pages(
+        self,
+        endpoint: str,
+        *,
+        item_key: str,
+        params: dict[str, Any] | None = None,
+        auth: bool = True,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Yield whole pages, following ``_links.next`` hrefs.
+
+        Raises :class:`PowensPaginationError` rather than ending quietly when the
+        listing cannot be completed (repeated or unusable next link,
+        :data:`MAX_PAGES`, page without its list, first one included): a truncated
+        history must not look like a complete one. A listing ends when ``_links`` or
+        its ``next`` is absent or ``null``, never on another falsy value, and only an
+        empty list is an empty listing. A bare list is a single, complete page.
+        """
+        data = await self._request("GET", endpoint, params=params, auth=auth)
+        if isinstance(data, list):
+            data = {item_key: data}
+        seen: set[str] = set()
+        while True:
+            if not isinstance(data, dict):
+                raise PowensPaginationError(f"{endpoint}: malformed page {len(seen) + 1}")
+            _listed(endpoint, data.get(item_key))
+            links = data.get("_links")
+            if links is None:
+                links = {}
+            if not isinstance(links, dict):
+                raise PowensPaginationError(f"{endpoint}: unusable links")
+            yield data
+            nxt = links.get("next")
+            if nxt is None:
+                return
+            if isinstance(nxt, dict):
+                nxt = nxt.get("href")
+            if not nxt or not isinstance(nxt, str) or nxt in seen:
+                raise PowensPaginationError(
+                    f"{endpoint}: repeated or unusable next link after {len(seen) + 1} page(s)"
+                )
+            seen.add(nxt)
+            if len(seen) >= MAX_PAGES:
+                raise PowensPaginationError(f"{endpoint}: more than {MAX_PAGES} pages")
+            data = await self._request("GET", nxt, auth=auth)
+
     async def _paginate(
         self,
         endpoint: str,
@@ -318,40 +376,10 @@ class PowensClient:
         params: dict[str, Any] | None = None,
         auth: bool = True,
     ) -> AsyncIterator[dict[str, Any]]:
-        """Yield raw items across pages, following ``_links.next`` hrefs.
-
-        Stops on a repeated or missing href, and after :data:`MAX_PAGES` pages, so a
-        server echoing the same ``next`` link can never spin this loop forever.
-        """
-        data = await self._request("GET", endpoint, params=params, auth=auth)
-        seen: set[str] = set()
-        pages = 0
-        while isinstance(data, dict):
-            for item in data.get(item_key) or []:
+        """Yield raw items across :meth:`_pages`."""
+        async for page in self._pages(endpoint, item_key=item_key, params=params, auth=auth):
+            for item in page[item_key]:
                 yield item
-            nxt = (data.get("_links") or {}).get("next")
-            if isinstance(nxt, dict):
-                nxt = nxt.get("href")
-            pages += 1
-            if not nxt or not isinstance(nxt, str):
-                break
-            if nxt in seen:
-                logger.warning(
-                    "%s: pagination stopped on a repeated next href after %d page(s) — "
-                    "results may be incomplete",
-                    endpoint,
-                    pages,
-                )
-                break
-            if pages >= MAX_PAGES:
-                logger.warning(
-                    "%s: pagination truncated at MAX_PAGES=%d — results are incomplete",
-                    endpoint,
-                    MAX_PAGES,
-                )
-                break
-            seen.add(nxt)
-            data = await self._request("GET", nxt, auth=auth)
 
     # ------------------------------------------------------------------- auth
 
@@ -503,11 +531,10 @@ class PowensClient:
 
     async def list_categories(self) -> list[Category]:
         """List the bank category catalog (``GET /banks/categories``)."""
-        data = await self._request(
-            "GET", "banks/categories", auth=self._access_token is not None
+        items = self._paginate(
+            "banks/categories", item_key="bank_category", auth=self._access_token is not None
         )
-        items = data.get("bank_category") if isinstance(data, dict) else data
-        return [Category.from_api(c) for c in (items or [])]
+        return [Category.from_api(c) async for c in items]
 
     async def list_connectors(
         self,
@@ -520,11 +547,13 @@ class PowensClient:
         This endpoint does not require authentication; the token is sent if present.
         """
         params = {"country_codes": country_codes, "id_payment": id_payment}
-        data = await self._request(
-            "GET", "connectors", params=params, auth=self._access_token is not None
+        items = self._paginate(
+            "connectors",
+            item_key="connectors",
+            params=params,
+            auth=self._access_token is not None,
         )
-        items = data.get("connectors") if isinstance(data, dict) else data
-        return [Connector.from_api(c) for c in (items or [])]
+        return [Connector.from_api(c) async for c in items]
 
     async def list_connections(
         self,
@@ -553,8 +582,11 @@ class PowensClient:
     ) -> AccountsList:
         """List a user's bank accounts with total balances (``GET /users/{id}/accounts``)."""
         params = {"all": "" if include_disabled else None}
-        data = await self._request("GET", f"users/{user_id}/accounts", params=params)
-        return AccountsList.from_api(data if isinstance(data, dict) else {"accounts": data})
+        endpoint = f"users/{user_id}/accounts"
+        pages = [p async for p in self._pages(endpoint, item_key="accounts", params=params)]
+        # The totals come with every page; the accounts are split across them.
+        accounts = [account for page in pages for account in page["accounts"]]
+        return AccountsList.from_api({**pages[0], "accounts": accounts})
 
     async def update_account(
         self,

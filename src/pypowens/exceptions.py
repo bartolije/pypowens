@@ -52,3 +52,12 @@ class PowensAuthError(PowensAPIError):
 
 class PowensRateLimitError(PowensAPIError):
     """Raised when Powens rate-limits the client (HTTP 429)."""
+
+
+class PowensPaginationError(PowensError):
+    """A paginated listing could not be read to the end.
+
+    Raised instead of returning a partial list that callers would take for the
+    whole one (repeated ``next`` href, page limit, malformed page). Nothing is
+    remembered: calling again restarts from the first page.
+    """

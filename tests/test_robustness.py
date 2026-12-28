@@ -7,7 +7,7 @@ import httpx
 import pytest
 import respx
 
-from pypowens import PowensAPIError, PowensClient, PowensRateLimitError
+from pypowens import PowensAPIError, PowensClient, PowensPaginationError, PowensRateLimitError
 
 BASE = "https://test-sandbox.biapi.pro/2.0"
 
@@ -93,10 +93,10 @@ async def test_pagination_stops_on_repeated_next_href():
         return_value=httpx.Response(200, json=page)
     )
     async with _client() as powens:
-        txns = await powens.list_transactions()
-    # 2 calls: the initial page, then the repeated href once — then it stops.
+        with pytest.raises(PowensPaginationError):
+            await powens.list_transactions()
+    # 2 calls: the initial page, then the repeated href once — then it raises.
     assert first.call_count == 2
-    assert len(txns) == 2
 
 
 # --------------------------------------------------------------------- cache

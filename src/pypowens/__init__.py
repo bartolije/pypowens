@@ -9,6 +9,7 @@ from .exceptions import (
     PowensAuthError,
     PowensConfigError,
     PowensError,
+    PowensPaginationError,
     PowensRateLimitError,
 )
 from .models import (
@@ -29,6 +30,7 @@ from .models import (
 __all__ = [
     "PowensClient",
     "PowensError",
+    "PowensPaginationError",
     "PowensConfigError",
     "PowensAPIError",
     "PowensAuthError",

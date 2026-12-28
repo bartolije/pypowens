@@ -6,6 +6,17 @@ All notable changes to this project. Format loosely based on
 
 ## [0.2.0] — unreleased
 
+### 28/12/2026 — pagination incomplète signalée, HTTPS exigé
+
+#### Changed
+- **Lib : une liste paginée qui ne peut pas être lue jusqu'au bout lève
+  `PowensPaginationError`** (lien répété ou inutilisable, trop de pages, page sans
+  sa liste, première comprise) au lieu de rendre un résultat partiel ou vide.
+  `list_accounts`, `list_connectors` et `list_categories` suivent désormais les pages.
+  Seul un `_links` ou un `next` absent ou nul termine une liste, pas `false`, `0` ou `[]`.
+- **Lib : HTTPS exigé** (sauf boucle locale) ; un lien de page doit garder le même
+  schéma et le même hôte.
+
 ### 23/10/2026 — « Reprendre » BoursoBank finissait sur un 502
 
 #### Fixed
